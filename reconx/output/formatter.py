@@ -97,3 +97,39 @@ def print_silent_subdomains(entries: List[Dict[str, Any]]) -> None:
         if sub:
             sys.stdout.write(f"{sub}\n")
 
+
+def print_nmap_style(entries: List[Dict[str, Any]]) -> None:
+    """Print findings in a vertical, Nmap-like style (one host per block)."""
+    console = Console()
+    for e in entries:
+        sub = e.get("subdomain", "") or ""
+        ip = e.get("ip", "") or ""
+        ports = ", ".join(str(p) for p in e.get("ports", [])) or "none"
+        cves = ", ".join(e.get("cves", [])) or "none"
+        risk = e.get("risk", "INFO")
+        exposures = e.get("exposures", []) or []
+
+        style = {
+            "CRITICAL": "bold red",
+            "HIGH": "red",
+            "MEDIUM": "yellow",
+            "INFO": "green",
+        }.get(risk, "white")
+
+        console.print(f"[bold]Host[/bold]: {sub} ({ip})")
+        console.print(f"  [bold]Risk[/bold]: [{style}]{risk}[/{style}]")
+        console.print(f"  [bold]Ports[/bold]: {ports}")
+        console.print(f"  [bold]CVEs[/bold]: {cves}")
+
+        if exposures:
+            console.print("  [bold]Exposed paths[/bold]:")
+            for ex in exposures:
+                path = ex.get("path", "")
+                preview = (ex.get("content_preview") or "").replace("\n", " ")
+                if preview:
+                    preview = preview[:120]
+                    console.print(f"    - {path} :: {preview}")
+                else:
+                    console.print(f"    - {path}")
+        console.print("")  # blank line between hosts
+

@@ -6,6 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import schedule
 import typer
@@ -51,7 +52,26 @@ def load_config() -> AppConfig:
 
 
 def print_banner() -> None:
-    stderr_console.print("[bold magenta]reconx[/bold magenta] - async reconnaissance toolkit")
+    banner = r"""
+========================
+       reconx
+========================
+"""
+    stderr_console.print(f"[bold magenta]{banner}[/bold magenta]")
+    stderr_console.print("[bold white]reconx[/bold white] - async reconnaissance toolkit\n")
+
+
+def _normalize_target(raw: str) -> str:
+    """Normalize a user-supplied target into a bare hostname/domain."""
+    text = raw.strip()
+    if "://" not in text:
+        # Handle things like example.com/, example.com/path
+        text = f"http://{text}"
+    parsed = urlparse(text)
+    host = parsed.netloc or parsed.path
+    # Strip possible trailing slash or path fragments
+    host = host.strip().strip("/")
+    return host.lower()
 
 
 def _parse_sources(sources: str) -> List[str]:
@@ -101,6 +121,8 @@ async def _run_single_scan(
         sys.stdout.write(formatter.format_csv(entries))
     elif output_format == "md":
         sys.stdout.write(formatter.format_markdown(entries) + "\n")
+    elif output_format == "nmap":
+        formatter.print_nmap_style(entries)
     else:
         formatter.print_table(entries, show_previews=verify)
 
@@ -200,9 +222,9 @@ def _run_monitor_loop(
 
 @app.command()
 def reconx(
-    target: str = typer.Argument(..., help="Target domain, e.g. example.com"),
+    target: str = typer.Argument(..., help="Target domain or URL, e.g. example.com or https://example.com"),
     output_format: str = typer.Option(
-        "table", "--output", "-o", help="Output format: json | table | csv | md"
+        "nmap", "--output", "-o", help="Output format: nmap | table | json | csv | md"
     ),
     sources: str = typer.Option(
         "all",
@@ -220,13 +242,14 @@ def reconx(
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass SQLite cache"),
 ) -> None:
     """Run reconnaissance against a target."""
+    normalized_target = _normalize_target(target)
     config = load_config()
 
     if monitor:
         if webhook is None:
             webhook = config.discord_webhook or None
         _run_monitor_loop(
-            target=target,
+            target=normalized_target,
             sources=sources,
             threads=threads,
             no_cache=no_cache,
@@ -237,7 +260,7 @@ def reconx(
 
     asyncio.run(
         _run_single_scan(
-            target=target,
+            target=normalized_target,
             output_format=output_format,
             sources=sources,
             threads=threads,
