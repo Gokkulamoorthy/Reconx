@@ -1,0 +1,8 @@
+shodan_api_key: ""
+virustotal_api_key: ""
+discord_webhook: ""
+threads: 50
+cache_ttl_hours: 24
+timeout_seconds: 5
+monitor_interval_hours: 6
+
