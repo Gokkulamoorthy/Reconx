@@ -173,3 +173,14 @@ def test_integration_api_failure_redaction():
         assert "[REDACTED]" in redacted
         assert "ConnectionError" in redacted
         assert "Authentication failed" in redacted
+
+
+def test_overlaps_in_both_orders():
+    for values in (["abc", "bcd", "abcdef"], ["abcdef", "bcd", "abc"]):
+        assert redact_secrets("!ABCdef!", values) == "![REDACTED]!"
+    assert redact_secrets("ababa", ["aba"]) == "[REDACTED]"
+
+
+def test_short_display_cannot_reveal_entire_value():
+    for length in range(1, 24):
+        assert redact_api_key("x" * length) == "[REDACTED]"

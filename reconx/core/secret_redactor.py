@@ -1,6 +1,6 @@
 """
-Secret redaction utilities for ReconX — ensures API keys, passwords, and other
-credentials never appear in console output, logs, or error messages.
+Secret redaction utilities for ReconX — masks explicitly supplied strings.
+Do not log raw exceptions or rely on pattern detection as a security boundary.
 
 Usage:
     try:
@@ -13,7 +13,7 @@ Usage:
 from __future__ import annotations
 
 import re
-from typing import Any, List, Optional
+from typing import List
 
 
 def redact_secrets(text: str, secrets: List[str]) -> str:
@@ -30,15 +30,21 @@ def redact_secrets(text: str, secrets: List[str]) -> str:
     if not text:
         return text
 
-    result = text
-    for secret in secrets:
-        if not secret:  # Skip empty secrets
-            continue
-        # Escape regex special characters in the secret
-        secret_escaped = re.escape(secret)
-        result = re.sub(secret_escaped, "[REDACTED]", result, flags=re.IGNORECASE)
-
-    return result
+    # Mark the union of matching spans, including overlapping credentials.
+    spans = []
+    for secret in set(filter(None, secrets)):
+        for match in re.finditer("(?=" + re.escape(secret) + ")", text, re.I):
+            spans.append((match.start(), match.start() + len(secret)))
+    if not spans:
+        return text
+    parts = []
+    end = 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts.extend((text[end:start], "[REDACTED]"))
+        end = max(end, stop)
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 def redact_exception(exception: Exception, secrets: List[str]) -> str:
@@ -68,7 +74,7 @@ def redact_api_key(api_key: str) -> str:
     Returns:
         Partially redacted key (e.g., "sk-ant-...abc123")
     """
-    if not api_key or len(api_key) < 8:
+    if not api_key or len(api_key) < 24:
         return "[REDACTED]"
 
     return f"{api_key[:6]}...{api_key[-6:]}"
