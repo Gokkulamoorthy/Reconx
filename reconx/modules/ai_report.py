@@ -27,7 +27,10 @@ async def draft(counts):
                         raise ValueError("Oversized model response")
                     body.extend(block)
         result = json.loads(body)
-        text = result.get("response") if isinstance(result, dict) else None
+        if (not isinstance(result, dict) or result.get("done") is not True
+                or result.get("done_reason", "stop") != "stop"):
+            raise ValueError("Incomplete response")
+        text = result.get("response")
         if not isinstance(text, str) or not text.strip() or len(text) > 1500:
             raise ValueError("Invalid draft")
         return text.strip()

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from reconx.dashboard.app import app, load_index
+from reconx.dashboard.app import app
 from reconx.dashboard.import_report import ingest
 
 TOKEN = "a" * 64
@@ -16,6 +16,7 @@ AUTH = {"Authorization": "Bearer " + TOKEN}
 @pytest.fixture
 def sample(tmp_path, monkeypatch):
     tmp_path.chmod(0o700)
+    monkeypatch.delenv("RECONX_ACCESS_FILE", raising=False)
     monkeypatch.setenv("RECONX_RESULTS_DIR", str(tmp_path))
     monkeypatch.setenv("RECONX_REPORT_TOKEN", TOKEN)
     monkeypatch.delenv("RECONX_LOCAL_AI", raising=False)
@@ -24,12 +25,11 @@ def sample(tmp_path, monkeypatch):
     return "/api/report/" + job, tmp_path / (job + ".json")
 
 
-def test_snapshot(sample):
+def test_live_read(sample):
     url, path = sample
     assert path.stat().st_mode & 0o777 == 0o600
     assert "private" not in path.read_text() and "hidden" not in path.read_text()
     with TestClient(app) as client:
-        path.unlink()
         assert client.get(url).status_code == 401
         assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
         result = client.get(url, headers=AUTH)
@@ -64,8 +64,8 @@ def test_reject_files(sample, change):
         else:
             rec["counts"]["HIGH"] = "private"
         path.write_text(json.dumps(rec))
-    with pytest.raises((ValueError, OSError)):
-        load_index(path.parent)
+    with TestClient(app) as client:
+        assert client.get(sample[0], headers=AUTH).status_code == 503
 
 
 @pytest.mark.parametrize("data", [b'{}', b'{"status":"queued","findings":[]}', b'{"findings":[1]}'])
@@ -77,7 +77,13 @@ def test_invalid_import(tmp_path, data):
 def test_local_draft(sample, monkeypatch):
     url, _ = sample
     monkeypatch.setenv("RECONX_LOCAL_AI", "1")
-    replies = [httpx.Response(500, text="private"), httpx.Response(200, json={"response": "Review."})]
+    replies = [
+        httpx.Response(500, text="private"),
+        httpx.Response(200, json={"response": "Partial", "done": False}),
+        httpx.Response(200, json={"response": "Partial", "done": True, "done_reason": "length"}),
+        httpx.Response(200, json={"response": "Partial"}),
+        httpx.Response(200, json={"response": "Review.", "done": True}),
+    ]
 
     async def send(self, request, **kwargs):
         req = request
@@ -91,7 +97,9 @@ def test_local_draft(sample, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     with TestClient(app) as client:
         assert client.post(url + "/draft").status_code == 401
-        error = client.post(url + "/draft", headers=AUTH)
-        assert error.status_code == 503 and "private" not in error.text
+        for _ in range(4):
+            error = client.post(url + "/draft", headers=AUTH)
+            assert error.status_code == 503
+            assert "private" not in error.text and "Partial" not in error.text
         result = client.post(url + "/draft", headers=AUTH)
         assert result.json()["unverified_draft"] == "Review."

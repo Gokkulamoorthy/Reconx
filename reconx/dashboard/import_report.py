@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
-from .app import check_root, LEVELS
+from .storage import LEVELS, check_root, publish, unique_fields
 
 
 def ingest(stream, root):
@@ -14,7 +14,7 @@ def ingest(stream, root):
     raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Export exceeds 16 MiB")
-    record = json.loads(raw)
+    record = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(record, dict) or not isinstance(record.get("findings"), list):
         raise ValueError("Expected a findings array")
     if record.get("completed", True) is not True or record.get("status", "completed") != "completed":
@@ -24,15 +24,15 @@ def ingest(stream, root):
         if not isinstance(finding, dict):
             raise ValueError("Malformed finding")
         level = finding.get("severity")
-        level = level.upper() if isinstance(level, str) else "UNKNOWN"
+        level = level.strip().upper() if isinstance(level, str) else "UNKNOWN"
         counts[level if level in counts else "UNKNOWN"] += 1
     job_id = str(uuid4())
-    path = root / (job_id + ".json")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as out:
-        json.dump({"job_id": job_id, "counts": counts}, out)
+    publish(root, job_id, counts)
     return job_id
 
 
 if __name__ == "__main__":
-    print(ingest(sys.stdin.buffer, Path(os.environ["RECONX_RESULTS_DIR"])))
+    try:
+        print(ingest(sys.stdin.buffer, Path(os.environ.get("RECONX_RESULTS_DIR", ""))))
+    except (ValueError, OSError, RecursionError):
+        sys.exit("Import failed. Check JSON, completion status, size and private directory.")

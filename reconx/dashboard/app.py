@@ -1,98 +1,113 @@
-"""Read-only, single-workspace report service. Run with uvicorn on loopback."""
+"""Read-only local report service. Bind to loopback."""
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from hmac import compare_digest
-import json
 import os
 from pathlib import Path
-import stat
+import time
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from reconx.modules.ai_report import draft
+from .storage import check_root, read_counts, read_private
 
 
-LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "UNKNOWN")
-MAX_BYTES = 4096
+def valid_token(value):
+    return 32 <= len(value) <= 256 and value.isascii() and value.isalnum()
 
 
-def check_root(root):
-    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
-        raise ValueError("Set an absolute, private report directory")
-    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-        raise ValueError("Report directory must be owner-only")
-
-
-def load_index(root):
-    check_root(root)
-    index = {}
-    for path in root.glob("*.json"):
-        job_id = UUID(path.stem)
-        if str(job_id) != path.stem or len(index) >= 10000:
-            raise ValueError("Invalid report filename or too many reports")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as source:
-            meta = os.fstat(fd)
-            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
-                    or meta.st_mode & 0o077 or meta.st_nlink != 1):
-                raise ValueError("Expected private, single-link report files")
-            data = source.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise ValueError("Report exceeds size limit")
-        record = json.loads(data)
-        if not isinstance(record, dict) or record.get("job_id") != str(job_id):
-            raise ValueError("Report ID mismatch")
-        counts = record.get("counts")
-        if (not isinstance(counts, dict) or counts.keys() != set(LEVELS)
-                or any(type(n) is not int or not 0 <= n <= 10**7 for n in counts.values())):
-            raise ValueError("Invalid severity counts")
-        index[job_id] = counts
-    return index
+def permissions(path, token):
+    # Load on demand so revocation takes effect on the next request.
+    policy = read_private(path, 65536)
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid access policy")
+    entry = policy.get(sha256(token.encode()).hexdigest())
+    if entry is None:
+        return None
+    if (not isinstance(entry, dict) or type(entry.get("expires")) is not int
+            or not isinstance(entry.get("reports"), list)
+            or not all(isinstance(v, str) for v in entry["reports"])):
+        raise ValueError("Malformed grant")
+    if entry["expires"] <= time.time():
+        return None
+    return frozenset(UUID(v) for v in entry["reports"])
 
 
 @asynccontextmanager
 async def lifespan(app):
     token = os.environ.get("RECONX_REPORT_TOKEN", "")
-    if len(token) < 32 or not token.isascii() or not token.isalnum():
-        raise RuntimeError("Set a random alphanumeric RECONX_REPORT_TOKEN (32+ chars)")
-    app.state.auth = ("Bearer " + token).encode()
-    app.state.index = load_index(Path(os.environ.get("RECONX_RESULTS_DIR", "")))
+    policy = os.environ.get("RECONX_ACCESS_FILE")
+    if policy is not None:
+        if token or not Path(policy).is_absolute():
+            raise RuntimeError("Set only an absolute RECONX_ACCESS_FILE in shared mode")
+        app.state.policy = Path(policy)
+        if not isinstance(read_private(app.state.policy, 65536), dict):
+            raise RuntimeError("Invalid access policy")
+    else:
+        if not valid_token(token):
+            raise RuntimeError("Set a random alphanumeric RECONX_REPORT_TOKEN (32-256 chars)")
+        app.state.policy = None
+    app.state.auth = token.encode()
+    app.state.root = Path(os.environ.get("RECONX_RESULTS_DIR", ""))
+    check_root(app.state.root)
     app.state.ai = os.environ.get("RECONX_LOCAL_AI") == "1"
     app.state.busy = False
-    yield
-    app.state.index.clear()
-    app.state.auth = b""
+    try:
+        yield
+    finally:
+        app.state.auth = b""
 
 
 app = FastAPI(lifespan=lifespan, openapi_url=None)
 
 
+async def authenticate(request, call_next):
+    headers = request.headers.getlist("authorization")
+    scheme, _, token = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+    if scheme.lower() == "bearer" and valid_token(token):
+        if app.state.policy is not None:
+            try:
+                allowed = await run_in_threadpool(permissions, app.state.policy, token)
+            except (ValueError, OSError, RecursionError):
+                return Response(status_code=503)
+            if allowed is not None:
+                request.state.allowed = allowed
+                return await call_next(request)
+        elif compare_digest(token.encode(), app.state.auth):
+            request.state.allowed = None
+            return await call_next(request)
+    return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+
+
 @app.middleware("http")
 async def protect(request: Request, call_next):
-    from fastapi.responses import Response
-    headers = request.headers.getlist("authorization")
-    if len(headers) != 1 or not compare_digest(headers[0].encode(), app.state.auth):
-        response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
-    else:
-        response = await call_next(request)
+    response = await authenticate(request, call_next)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
 
 @app.get("/api/report/{job_id}")
-async def report(job_id: UUID):
-    counts = app.state.index.get(job_id)
-    if counts is None:
+async def report(job_id: UUID, request: Request):
+    allowed = request.state.allowed
+    if allowed is not None and job_id not in allowed:
         raise HTTPException(404, "Report unavailable")
+    try:
+        counts = await run_in_threadpool(read_counts, app.state.root, job_id)
+    except FileNotFoundError:
+        raise HTTPException(404, "Report unavailable") from None
+    except (ValueError, OSError, RecursionError):
+        raise HTTPException(503, "Report temporarily unavailable") from None
     return {"job_id": str(job_id), "counts": counts, "total": sum(counts.values())}
 
 
 @app.post("/api/report/{job_id}/draft")
-async def summary(job_id: UUID):
+async def summary(job_id: UUID, request: Request):
     if not app.state.ai:
         raise HTTPException(404, "Drafts disabled")
-    data = await report(job_id)
+    data = await report(job_id, request)
     if app.state.busy:
         raise HTTPException(429, "Draft already in progress")
     app.state.busy = True
